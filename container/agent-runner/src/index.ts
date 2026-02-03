@@ -4,13 +4,11 @@
  */
 
 import fs from 'fs';
-import path from 'path';
-import { query, HookCallback, PreCompactHookInput } from '@anthropic-ai/claude-agent-sdk';
-import { createIpcMcp } from './ipc-mcp.js';
+import { spawn } from 'child_process';
+import { executeToolCall, ToolCall } from './ipc-tools.js';
 
 interface ContainerInput {
   prompt: string;
-  sessionId?: string;
   groupFolder: string;
   chatJid: string;
   isMain: boolean;
@@ -20,19 +18,7 @@ interface ContainerInput {
 interface ContainerOutput {
   status: 'success' | 'error';
   result: string | null;
-  newSessionId?: string;
   error?: string;
-}
-
-interface SessionEntry {
-  sessionId: string;
-  fullPath: string;
-  summary: string;
-  firstPrompt: string;
-}
-
-interface SessionsIndex {
-  entries: SessionEntry[];
 }
 
 async function readStdin(): Promise<string> {
@@ -58,146 +44,116 @@ function log(message: string): void {
   console.error(`[agent-runner] ${message}`);
 }
 
-function getSessionSummary(sessionId: string, transcriptPath: string): string | null {
-  // sessions-index.json is in the same directory as the transcript
-  const projectDir = path.dirname(transcriptPath);
-  const indexPath = path.join(projectDir, 'sessions-index.json');
-
-  if (!fs.existsSync(indexPath)) {
-    log(`Sessions index not found at ${indexPath}`);
-    return null;
-  }
-
+function readMemoryFile(filePath: string): string | null {
   try {
-    const index: SessionsIndex = JSON.parse(fs.readFileSync(indexPath, 'utf-8'));
-    const entry = index.entries.find(e => e.sessionId === sessionId);
-    if (entry?.summary) {
-      return entry.summary;
+    if (fs.existsSync(filePath)) {
+      return fs.readFileSync(filePath, 'utf-8').trim();
     }
   } catch (err) {
-    log(`Failed to read sessions index: ${err instanceof Error ? err.message : String(err)}`);
+    log(`Failed to read memory file ${filePath}: ${err instanceof Error ? err.message : String(err)}`);
   }
-
   return null;
 }
 
-/**
- * Archive the full transcript to conversations/ before compaction.
- */
-function createPreCompactHook(): HookCallback {
-  return async (input, _toolUseId, _context) => {
-    const preCompact = input as PreCompactHookInput;
-    const transcriptPath = preCompact.transcript_path;
-    const sessionId = preCompact.session_id;
+function buildMemoryContext(): string {
+  const globalMemoryPath = fs.existsSync('/workspace/global/CLAUDE.md')
+    ? '/workspace/global/CLAUDE.md'
+    : '/workspace/project/groups/CLAUDE.md';
+  const groupMemoryPath = '/workspace/group/CLAUDE.md';
 
-    if (!transcriptPath || !fs.existsSync(transcriptPath)) {
-      log('No transcript found for archiving');
-      return {};
-    }
+  const globalMemory = readMemoryFile(globalMemoryPath);
+  const groupMemory = readMemoryFile(groupMemoryPath);
 
-    try {
-      const content = fs.readFileSync(transcriptPath, 'utf-8');
-      const messages = parseTranscript(content);
-
-      if (messages.length === 0) {
-        log('No messages to archive');
-        return {};
-      }
-
-      const summary = getSessionSummary(sessionId, transcriptPath);
-      const name = summary ? sanitizeFilename(summary) : generateFallbackName();
-
-      const conversationsDir = '/workspace/group/conversations';
-      fs.mkdirSync(conversationsDir, { recursive: true });
-
-      const date = new Date().toISOString().split('T')[0];
-      const filename = `${date}-${name}.md`;
-      const filePath = path.join(conversationsDir, filename);
-
-      const markdown = formatTranscriptMarkdown(messages, summary);
-      fs.writeFileSync(filePath, markdown);
-
-      log(`Archived conversation to ${filePath}`);
-    } catch (err) {
-      log(`Failed to archive transcript: ${err instanceof Error ? err.message : String(err)}`);
-    }
-
-    return {};
-  };
+  const parts: string[] = [];
+  if (globalMemory) {
+    parts.push(`GLOBAL MEMORY:\n${globalMemory}`);
+  }
+  if (groupMemory) {
+    parts.push(`GROUP MEMORY:\n${groupMemory}`);
+  }
+  return parts.length > 0 ? parts.join('\n\n') : '';
 }
 
-function sanitizeFilename(summary: string): string {
-  return summary
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 50);
+
+const TOOL_INSTRUCTIONS = `You are NanoClaw running on Codex. You can call tools to interact with the host.
+Always respond with a single JSON object, and nothing else.
+
+Tool call format:
+{"type":"tool_call","name":"send_message","arguments":{"text":"..."}}
+
+Final response format:
+{"type":"final","content":"..."}
+
+Available tools and arguments:
+- send_message: { "text": string }
+- schedule_task: { "prompt": string, "schedule_type": "cron"|"interval"|"once", "schedule_value": string, "context_mode"?: "group"|"isolated", "target_group"?: string }
+- list_tasks: {}
+- pause_task: { "task_id": string }
+- resume_task: { "task_id": string }
+- cancel_task: { "task_id": string }
+`;
+
+function parseJsonResponse(output: string): ToolCall | { type: 'final'; content: string } | null {
+  const trimmed = output.trim();
+  if (!trimmed) return null;
+  const start = trimmed.indexOf('{');
+  const end = trimmed.lastIndexOf('}');
+  if (start === -1 || end === -1 || end <= start) return null;
+  const jsonText = trimmed.slice(start, end + 1);
+  try {
+    return JSON.parse(jsonText);
+  } catch {
+    return null;
+  }
 }
 
-function generateFallbackName(): string {
-  const time = new Date();
-  return `conversation-${time.getHours().toString().padStart(2, '0')}${time.getMinutes().toString().padStart(2, '0')}`;
+function parseArgs(raw: string): string[] {
+  if (!raw.trim()) return [];
+  const matches = raw.match(/(?:[^\s"]+|"[^"]*")+/g);
+  if (!matches) return [];
+  return matches.map(arg => arg.replace(/^"|"$/g, ''));
 }
 
-interface ParsedMessage {
-  role: 'user' | 'assistant';
-  content: string;
-}
-
-function parseTranscript(content: string): ParsedMessage[] {
-  const messages: ParsedMessage[] = [];
-
-  for (const line of content.split('\n')) {
-    if (!line.trim()) continue;
-    try {
-      const entry = JSON.parse(line);
-      if (entry.type === 'user' && entry.message?.content) {
-        const text = typeof entry.message.content === 'string'
-          ? entry.message.content
-          : entry.message.content.map((c: { text?: string }) => c.text || '').join('');
-        if (text) messages.push({ role: 'user', content: text });
-      } else if (entry.type === 'assistant' && entry.message?.content) {
-        const textParts = entry.message.content
-          .filter((c: { type: string }) => c.type === 'text')
-          .map((c: { text: string }) => c.text);
-        const text = textParts.join('');
-        if (text) messages.push({ role: 'assistant', content: text });
-      }
-    } catch {
-    }
+async function runCodex(prompt: string): Promise<string> {
+  if (process.env.CODEX_OAUTH_TOKEN && !process.env.OPENAI_OAUTH_TOKEN) {
+    process.env.OPENAI_OAUTH_TOKEN = process.env.CODEX_OAUTH_TOKEN;
   }
 
-  return messages;
-}
+  const cliPath = process.env.CODEX_CLI_PATH || 'codex';
+  const rawArgs = process.env.CODEX_CLI_ARGS || '';
+  const args = parseArgs(rawArgs);
+  const promptIndex = args.indexOf('{prompt}');
+  const usesPromptArg = promptIndex !== -1;
 
-function formatTranscriptMarkdown(messages: ParsedMessage[], title?: string | null): string {
-  const now = new Date();
-  const formatDateTime = (d: Date) => d.toLocaleString('en-US', {
-    month: 'short',
-    day: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-    hour12: true
+  if (usesPromptArg) {
+    args[promptIndex] = prompt;
+  }
+
+  return new Promise((resolve, reject) => {
+    const child = spawn(cliPath, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+
+    child.stdout.on('data', data => { stdout += data.toString(); });
+    child.stderr.on('data', data => { stderr += data.toString(); });
+
+    child.on('error', err => {
+      reject(new Error(`Failed to start Codex CLI: ${err.message}`));
+    });
+
+    child.on('close', code => {
+      if (code !== 0) {
+        reject(new Error(`Codex CLI exited with code ${code}: ${stderr.trim() || stdout.trim()}`));
+      } else {
+        resolve(stdout.trim());
+      }
+    });
+
+    if (!usesPromptArg) {
+      child.stdin.write(prompt);
+      child.stdin.end();
+    }
   });
-
-  const lines: string[] = [];
-  lines.push(`# ${title || 'Conversation'}`);
-  lines.push('');
-  lines.push(`Archived: ${formatDateTime(now)}`);
-  lines.push('');
-  lines.push('---');
-  lines.push('');
-
-  for (const msg of messages) {
-    const sender = msg.role === 'user' ? 'User' : 'Andy';
-    const content = msg.content.length > 2000
-      ? msg.content.slice(0, 2000) + '...'
-      : msg.content;
-    lines.push(`**${sender}**: ${content}`);
-    lines.push('');
-  }
-
-  return lines.join('\n');
 }
 
 async function main(): Promise<void> {
@@ -216,61 +172,48 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const ipcMcp = createIpcMcp({
-    chatJid: input.chatJid,
-    groupFolder: input.groupFolder,
-    isMain: input.isMain
-  });
-
   let result: string | null = null;
-  let newSessionId: string | undefined;
 
   // Add context for scheduled tasks
   let prompt = input.prompt;
   if (input.isScheduledTask) {
-    prompt = `[SCHEDULED TASK - You are running automatically, not in response to a user message. Use mcp__nanoclaw__send_message if needed to communicate with the user.]\n\n${input.prompt}`;
+    prompt = `[SCHEDULED TASK - You are running automatically, not in response to a user message. Use send_message if needed to communicate with the user.]\n\n${input.prompt}`;
   }
 
   try {
-    log('Starting agent...');
+    log('Starting Codex agent...');
 
-    for await (const message of query({
-      prompt,
-      options: {
-        cwd: '/workspace/group',
-        resume: input.sessionId,
-        allowedTools: [
-          'Bash',
-          'Read', 'Write', 'Edit', 'Glob', 'Grep',
-          'WebSearch', 'WebFetch',
-          'mcp__nanoclaw__*'
-        ],
-        permissionMode: 'bypassPermissions',
-        allowDangerouslySkipPermissions: true,
-        settingSources: ['project'],
-        mcpServers: {
-          nanoclaw: ipcMcp
-        },
-        hooks: {
-          PreCompact: [{ hooks: [createPreCompactHook()] }]
-        }
-      }
-    })) {
-      if (message.type === 'system' && message.subtype === 'init') {
-        newSessionId = message.session_id;
-        log(`Session initialized: ${newSessionId}`);
+    const memoryContext = buildMemoryContext();
+    let workingPrompt = `${TOOL_INSTRUCTIONS}\n\n${memoryContext ? `${memoryContext}\n\n` : ''}${prompt}`;
+    const toolContext = {
+      chatJid: input.chatJid,
+      groupFolder: input.groupFolder,
+      isMain: input.isMain
+    };
+
+    const maxSteps = parseInt(process.env.CODEX_MAX_STEPS || '6', 10);
+    for (let step = 0; step < maxSteps; step++) {
+      const output = await runCodex(workingPrompt);
+      const parsed = parseJsonResponse(output);
+
+      if (parsed && parsed.type === 'tool_call') {
+        const toolResult = await executeToolCall(parsed, toolContext);
+        workingPrompt = `${TOOL_INSTRUCTIONS}\n\n${prompt}\n\nTool result:\n${toolResult}\n\nRespond with another tool call or final response.`;
+        continue;
       }
 
-      if ('result' in message && message.result) {
-        result = message.result as string;
+      if (parsed && parsed.type === 'final') {
+        result = parsed.content;
+      } else {
+        result = output;
       }
+      break;
     }
 
-    log('Agent completed successfully');
+    log('Codex agent completed successfully');
     writeOutput({
       status: 'success',
-      result,
-      newSessionId
+      result
     });
 
   } catch (err) {
@@ -279,7 +222,6 @@ async function main(): Promise<void> {
     writeOutput({
       status: 'error',
       result: null,
-      newSessionId,
       error: errorMessage
     });
     process.exit(1);

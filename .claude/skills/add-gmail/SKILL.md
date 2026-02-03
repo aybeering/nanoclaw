@@ -195,7 +195,7 @@ allowedTools: [
 
 Read `src/container-runner.ts` and find the `buildVolumeMounts` function.
 
-Add this mount block (after the `.claude` mount is a good location):
+Add this mount block (after the IPC mount is a good location):
 
 ```typescript
 // Gmail credentials directory
@@ -565,17 +565,11 @@ async function runEmailAgent(
   // Use existing runContainerAgent
   const output = await runContainerAgent(emailGroup, {
     prompt,
-    sessionId: sessions[groupFolder],
     groupFolder,
     chatJid: `email:${email.from}`,  // Use email: prefix for JID
     isMain: false,
     isScheduledTask: false
   });
-
-  if (output.newSessionId) {
-    sessions[groupFolder] = output.newSessionId;
-    saveJson(path.join(DATA_DIR, 'sessions.json'), sessions);
-  }
 
   return output.status === 'success' ? output.result : null;
 }
@@ -583,7 +577,7 @@ async function runEmailAgent(
 
 ### Step 7: Update IPC for Email Responses (Optional)
 
-If you want the agent to be able to send emails proactively from within a session, read `container/agent-runner/src/ipc-mcp.ts` and add this tool:
+If you want the agent to be able to send emails proactively, read `container/agent-runner/src/ipc-tools.ts` and add this tool:
 
 ```typescript
 // Add to the MCP tools

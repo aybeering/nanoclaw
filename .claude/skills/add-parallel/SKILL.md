@@ -69,12 +69,12 @@ Add `PARALLEL_API_KEY` to allowed environment variables in `src/container-runner
 
 Find the line:
 ```typescript
-const allowedVars = ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY'];
+const allowedVars = ['CODEX_OAUTH_TOKEN', 'OPENAI_OAUTH_TOKEN'];
 ```
 
 Replace with:
 ```typescript
-const allowedVars = ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'PARALLEL_API_KEY'];
+const allowedVars = ['CODEX_OAUTH_TOKEN', 'OPENAI_OAUTH_TOKEN', 'PARALLEL_API_KEY'];
 ```
 
 ### 4. Configure MCP Servers in Agent Runner

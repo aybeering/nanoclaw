@@ -19,7 +19,7 @@ import {
   IPC_POLL_INTERVAL,
   TIMEZONE
 } from './config.js';
-import { RegisteredGroup, Session, NewMessage } from './types.js';
+import { RegisteredGroup, NewMessage } from './types.js';
 import { initDatabase, storeMessage, storeChatMetadata, getNewMessages, getMessagesSince, getAllTasks, getTaskById, updateChatName, getAllChats, getLastGroupSync, setLastGroupSync } from './db.js';
 import { startSchedulerLoop } from './task-scheduler.js';
 import { runContainerAgent, writeTasksSnapshot, writeGroupsSnapshot, AvailableGroup } from './container-runner.js';
@@ -34,7 +34,6 @@ const logger = pino({
 
 let sock: WASocket;
 let lastTimestamp = '';
-let sessions: Session = {};
 let registeredGroups: Record<string, RegisteredGroup> = {};
 let lastAgentTimestamp: Record<string, string> = {};
 
@@ -51,14 +50,12 @@ function loadState(): void {
   const state = loadJson<{ last_timestamp?: string; last_agent_timestamp?: Record<string, string> }>(statePath, {});
   lastTimestamp = state.last_timestamp || '';
   lastAgentTimestamp = state.last_agent_timestamp || {};
-  sessions = loadJson(path.join(DATA_DIR, 'sessions.json'), {});
   registeredGroups = loadJson(path.join(DATA_DIR, 'registered_groups.json'), {});
   logger.info({ groupCount: Object.keys(registeredGroups).length }, 'State loaded');
 }
 
 function saveState(): void {
   saveJson(path.join(DATA_DIR, 'router_state.json'), { last_timestamp: lastTimestamp, last_agent_timestamp: lastAgentTimestamp });
-  saveJson(path.join(DATA_DIR, 'sessions.json'), sessions);
 }
 
 function registerGroup(jid: string, group: RegisteredGroup): void {
@@ -138,7 +135,7 @@ async function processMessage(msg: NewMessage): Promise<void> {
   // Main group responds to all messages; other groups require trigger prefix
   if (!isMainGroup && !TRIGGER_PATTERN.test(content)) return;
 
-  // Get all messages since last agent interaction so the session has full context
+  // Get all messages since last agent interaction so the prompt has full context
   const sinceTimestamp = lastAgentTimestamp[msg.chat_jid] || '';
   const missedMessages = getMessagesSince(msg.chat_jid, sinceTimestamp, ASSISTANT_NAME);
 
@@ -169,7 +166,6 @@ async function processMessage(msg: NewMessage): Promise<void> {
 
 async function runAgent(group: RegisteredGroup, prompt: string, chatJid: string): Promise<string | null> {
   const isMain = group.folder === MAIN_GROUP_FOLDER;
-  const sessionId = sessions[group.folder];
 
   // Update tasks snapshot for container to read (filtered by group)
   const tasks = getAllTasks();
@@ -190,16 +186,11 @@ async function runAgent(group: RegisteredGroup, prompt: string, chatJid: string)
   try {
     const output = await runContainerAgent(group, {
       prompt,
-      sessionId,
       groupFolder: group.folder,
       chatJid,
       isMain
     });
 
-    if (output.newSessionId) {
-      sessions[group.folder] = output.newSessionId;
-      saveJson(path.join(DATA_DIR, 'sessions.json'), sessions);
-    }
 
     if (output.status === 'error') {
       logger.error({ group: group.name, error: output.error }, 'Container agent error');
@@ -489,7 +480,7 @@ async function connectWhatsApp(): Promise<void> {
     const { connection, lastDisconnect, qr } = update;
 
     if (qr) {
-      const msg = 'WhatsApp authentication required. Run /setup in Claude Code.';
+      const msg = 'WhatsApp authentication required. Run /setup in Codex.';
       logger.error(msg);
       exec(`osascript -e 'display notification "${msg}" with title "NanoClaw" sound name "Basso"'`);
       setTimeout(() => process.exit(1), 1000);
@@ -518,7 +509,6 @@ async function connectWhatsApp(): Promise<void> {
       startSchedulerLoop({
         sendMessage,
         registeredGroups: () => registeredGroups,
-        getSessions: () => sessions
       });
       startIpcWatcher();
       startMessageLoop();
